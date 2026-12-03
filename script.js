@@ -19,8 +19,15 @@ let weekDates = { "Current Week": "", "Next Week": "", "Week 2 Out": "" };
 let weekForms = { "Current Week": "A", "Next Week": "B", "Week 2 Out": "A" };
 
 let isEditMode = false;
-let undoStack = [];
 let draggedRowIndex = null;
+
+// --- PER-PAGE UNDO STACKS (LAST 5 ACTIONS PER TAB) ---
+const undoStacksByTab = {
+    "Current Week": [],
+    "Next Week": [],
+    "Week 2 Out": [],
+    "Master Task List": []
+};
 
 // --- SERIALIZED REQUEST QUEUE (PREVENTS RACE CONDITIONS & OVERWRITES) ---
 let writeQueue = [];
@@ -39,11 +46,6 @@ function updateSyncIndicator() {
     }
 }
 
-/**
- * Enqueues a write payload so requests execute strictly sequentially (FIFO).
- * If a new 'syncMasterList' arrives while an older 'syncMasterList' is still waiting
- * in the queue, the older superseded snapshot is replaced so only the newest state writes.
- */
 function enqueueWrite(payloadObj) {
     if (payloadObj.action === "syncMasterList") {
         writeQueue = writeQueue.filter(item => item.action !== "syncMasterList");
@@ -77,9 +79,6 @@ async function processWriteQueue() {
     updateSyncIndicator();
 }
 
-/**
- * Waits until all queued writes have finished before running a fresh GET fetch.
- */
 async function waitForQueueFlush() {
     if (masterSyncTimer) {
         clearTimeout(masterSyncTimer);
@@ -99,7 +98,6 @@ async function fetchTasks(sheetName) {
     const contentEl = document.getElementById('checklist-content');
     contentEl.innerHTML = "<div style='padding:20px;text-align:center;font-weight:600;color:#475569;'>Loading checklist matrix...</div>";
     
-    // Ensure any rapid edits just made finish saving before reading from Google Sheets
     await waitForQueueFlush();
 
     const isArchive = sheetName.startsWith("Archive");
@@ -163,7 +161,7 @@ function changeArchiveWeek(stamp) {
 }
 
 // ============================================================================
-// 2. HELPER UTILITIES & UNDO STACK
+// 2. HELPER UTILITIES & PER-PAGE UNDO STACK
 // ============================================================================
 
 function getScheduleType(task) {
@@ -187,37 +185,111 @@ function toggleEditMode() {
     renderChecklist();
 }
 
+function getActiveUndoStack() {
+    if (!undoStacksByTab[currentTabName]) {
+        undoStacksByTab[currentTabName] = [];
+    }
+    return undoStacksByTab[currentTabName];
+}
+
 function pushUndoAction(actionObj) {
-    undoStack.push(actionObj);
-    if (undoStack.length > 5) undoStack.shift();
+    const stack = getActiveUndoStack();
+    stack.push(actionObj);
+    if (stack.length > 5) stack.shift(); // Keep last 5 edits per page
     updateUndoButton();
 }
 
 function updateUndoButton() {
     const btn = document.getElementById('undo-btn');
-    if (undoStack.length > 0) {
+    if (!btn) return;
+    
+    // Hide on read-only Archive view
+    if (currentTabName.startsWith("Archive")) {
+        btn.style.display = "none";
+        return;
+    }
+
+    const stack = getActiveUndoStack();
+    if (stack.length > 0) {
         btn.style.display = "inline-block";
-        btn.innerText = `↩ Undo (${undoStack.length})`;
+        btn.innerText = `↩ Undo (${stack.length})`;
     } else {
         btn.style.display = "none";
     }
 }
 
-function undoLastAction() {
-    if (undoStack.length === 0) return;
-    const action = undoStack.pop();
+async function undoLastAction() {
+    const stack = getActiveUndoStack();
+    if (stack.length === 0) return;
+
+    const action = stack.pop();
     updateUndoButton();
 
-    const item = taskData.find(t => t.rowNum == action.rowNum);
-
-    if (action.type === 'cell') {
-        if (item) item[action.field] = action.oldValue;
+    // 1. Master Task List Snapshot Undo (covers field edits, reorders, deletes, and adds)
+    if (action.type === 'masterSnapshot') {
+        taskData = JSON.parse(JSON.stringify(action.snapshot));
         renderChecklist();
-        enqueueWrite({ action: "updateCell", rowNum: action.rowNum, colNum: action.colNum, value: action.oldValue, sheet: action.sheet });
-    } else if (action.type === 'day') {
+        scheduleMasterListSync(true);
+        return;
+    }
+
+    // 2. Matrix Single-Cell Undo (Initials, Section, Description)
+    if (action.type === 'cell') {
+        const item = taskData.find(t => t.rowNum == action.rowNum);
+        if (item) {
+            item[action.field] = action.oldValue;
+            if (action.field === 'Initials') {
+                const isDone = (action.oldValue && action.oldValue.trim().length > 0) ? "TRUE" : "FALSE";
+                item['Done?'] = isDone;
+                enqueueWrite({
+                    action: "updateFullRow",
+                    sheet: action.sheet,
+                    rowNum: action.rowNum,
+                    values: [item.Day, item.Section || "", item["Task Description"] || "", isDone === "TRUE", action.oldValue, item.Timestamp || ""]
+                });
+            } else {
+                enqueueWrite({ action: "updateCell", rowNum: action.rowNum, colNum: action.colNum, value: action.oldValue, sheet: action.sheet });
+            }
+        }
+        renderChecklist();
+    } 
+    // 3. Matrix Drag-and-Drop Day Move Undo
+    else if (action.type === 'day') {
+        const item = taskData.find(t => t.rowNum == action.rowNum);
         if (item) item.Day = action.oldDay;
         renderChecklist();
         enqueueWrite({ action: "updateCell", rowNum: action.rowNum, colNum: 1, value: action.oldDay, sheet: action.sheet });
+    } 
+    // 4. Matrix Daily Group Edit Undo (restores Section & Description across all days)
+    else if (action.type === 'dailyGroup') {
+        action.rows.forEach(prev => {
+            const match = taskData.find(t => t.rowNum == prev.rowNum);
+            if (match) {
+                match.Section = prev.oldSec;
+                match["Task Description"] = prev.oldDesc;
+                enqueueWrite({
+                    action: "updateFullRow",
+                    sheet: action.sheet,
+                    rowNum: match.rowNum,
+                    values: [match.Day, prev.oldSec, prev.oldDesc, match["Done?"] === true || match["Done?"] === "TRUE", match.Initials || "", match.Timestamp || ""]
+                });
+            }
+        });
+        renderChecklist();
+    }
+    // 5. Matrix Deleted Task(s) Undo (re-adds deleted task rows back to sheet)
+    else if (action.type === 'matrixDelete') {
+        for (const deletedTask of action.deletedRows) {
+            enqueueWrite({
+                action: "addTask",
+                section: deletedTask.Section || "",
+                desc: deletedTask["Task Description"] || "",
+                schedule: deletedTask.Day,
+                frequency: "Every Week",
+                sheet: action.sheet
+            });
+        }
+        await fetchTasks(action.sheet);
     }
 }
 
@@ -274,6 +346,8 @@ function renderChecklist() {
     
     document.getElementById('rotate-btn-wrapper').style.display = isNextWeekTab ? 'flex' : 'none';
     document.getElementById('new-frequency').style.display = isMasterTab ? 'inline-block' : 'none';
+
+    updateUndoButton();
 
     if (isPlanningTab) {
         document.getElementById('planning-form-select').value = weekForms[currentTabName] || "A";
@@ -476,10 +550,6 @@ function renderChecklist() {
     container.appendChild(table);
 }
 
-/**
- * Renders the Master Task List ("Default Week") using array indices rather than
- * fragile rowNums so fast edits to Section, Description, Day, Frequency, and Order never collide.
- */
 function renderMasterTaskTable(container) {
     if (taskData.length === 0) {
         container.innerHTML = "<div style='padding: 20px; text-align: center;'>No tasks found in Default Week. Use the bar above to add tasks.</div>";
@@ -553,12 +623,16 @@ function renderMasterTaskTable(container) {
 // 4. ATOMIC MASTER LIST UPDATES & QUEUED MATRIX MUTATIONS
 // ============================================================================
 
-/**
- * Updates any field on the Master Task List in local memory immediately and schedules
- * a debounced full-table snapshot sync so rapid multi-field edits never overwrite each other.
- */
 function updateMasterField(index, fieldName, newValue) {
     if (!taskData[index]) return;
+    if ((taskData[index][fieldName] || "") === newValue) return;
+
+    // Record snapshot before applying change so it can be undone
+    pushUndoAction({
+        type: 'masterSnapshot',
+        snapshot: JSON.parse(JSON.stringify(taskData))
+    });
+
     taskData[index][fieldName] = newValue;
     if (fieldName === "Schedule Type") {
         taskData[index].ScheduleType = newValue;
@@ -568,9 +642,15 @@ function updateMasterField(index, fieldName, newValue) {
 
 function deleteMasterRow(index) {
     if (!confirm("Delete this task from Default Week?")) return;
+
+    pushUndoAction({
+        type: 'masterSnapshot',
+        snapshot: JSON.parse(JSON.stringify(taskData))
+    });
+
     taskData.splice(index, 1);
     renderChecklist();
-    scheduleMasterListSync(true); // Flush immediately on delete
+    scheduleMasterListSync(true);
 }
 
 function handleMasterRowDragStart(event, index) {
@@ -583,17 +663,18 @@ function handleMasterRowDrop(event, targetIndex) {
     event.currentTarget.classList.remove('drag-over-row');
     if (draggedRowIndex === null || draggedRowIndex === targetIndex) return;
 
+    pushUndoAction({
+        type: 'masterSnapshot',
+        snapshot: JSON.parse(JSON.stringify(taskData))
+    });
+
     const movedItem = taskData.splice(draggedRowIndex, 1)[0];
     taskData.splice(targetIndex, 0, movedItem);
     draggedRowIndex = null;
     renderChecklist();
-    scheduleMasterListSync(true); // Flush immediately on drop
+    scheduleMasterListSync(true);
 }
 
-/**
- * Coalesces rapid edits (e.g., typing section -> tabbing to description -> changing day -> changing A/B)
- * into a single clean sheet write 350ms after your last edit.
- */
 function scheduleMasterListSync(immediate = false) {
     if (masterSyncTimer) {
         clearTimeout(masterSyncTimer);
@@ -613,7 +694,7 @@ function scheduleMasterListSync(immediate = false) {
 
 function flushMasterListNow() {
     const payload = taskData.map((t, idx) => {
-        t.rowNum = idx + 2; // Keep local rowNums synchronized with sheet rows
+        t.rowNum = idx + 2;
         return {
             section: t.Section || "",
             desc: t["Task Description"] || "",
@@ -636,7 +717,6 @@ function handleAsyncInitials(rowNum, initials) {
         item['Done?'] = isDone;
 
         renderChecklist();
-        // Send single atomic row update instead of two separate cell calls
         enqueueWrite({ 
             action: "updateFullRow", 
             sheet: currentTabName, 
@@ -660,6 +740,15 @@ function handleDailyGroupEdit(oldSec, oldDesc, newSec, newDesc) {
     if (oldSec === newSec && oldDesc === newDesc) return;
     
     const matchingRows = taskData.filter(t => (t.Section || "") === oldSec && (t["Task Description"] || "") === oldDesc);
+    if (matchingRows.length === 0) return;
+
+    // Save previous values across all matching days so Undo restores the whole group
+    pushUndoAction({
+        type: 'dailyGroup',
+        sheet: currentTabName,
+        rows: matchingRows.map(r => ({ rowNum: r.rowNum, oldSec: r.Section || "", oldDesc: r["Task Description"] || "" }))
+    });
+
     matchingRows.forEach(r => {
         r.Section = newSec;
         r["Task Description"] = newDesc;
@@ -741,8 +830,12 @@ async function addNewTask() {
     document.getElementById('new-section').value = "";
     document.getElementById('new-desc').value = "";
 
-    // If on Master List, append locally and sync full list cleanly
     if (currentTabName === "Master Task List") {
+        pushUndoAction({
+            type: 'masterSnapshot',
+            snapshot: JSON.parse(JSON.stringify(taskData))
+        });
+
         taskData.push({
             Section: section,
             "Task Description": desc,
@@ -769,6 +862,15 @@ async function addNewTask() {
 
 async function deleteSingleTask(rowNum) {
     if (!confirm("Delete this task?")) return;
+    const deleted = taskData.find(t => t.rowNum == rowNum);
+    if (deleted) {
+        pushUndoAction({
+            type: 'matrixDelete',
+            sheet: currentTabName,
+            deletedRows: [JSON.parse(JSON.stringify(deleted))]
+        });
+    }
+
     taskData = taskData.filter(t => t.rowNum != rowNum);
     renderChecklist();
     enqueueWrite({ action: "deleteTask", rowNum: rowNum, sheet: currentTabName });
@@ -777,6 +879,15 @@ async function deleteSingleTask(rowNum) {
 
 async function deleteDailyTaskGroup(section, desc) {
     if (!confirm(`Delete "${desc}" from all days on this sheet?`)) return;
+    const deletedRows = taskData.filter(t => (t.Section || "") === section && (t["Task Description"] || "") === desc);
+    if (deletedRows.length > 0) {
+        pushUndoAction({
+            type: 'matrixDelete',
+            sheet: currentTabName,
+            deletedRows: JSON.parse(JSON.stringify(deletedRows))
+        });
+    }
+
     taskData = taskData.filter(t => !((t.Section || "") === section && (t["Task Description"] || "") === desc));
     renderChecklist();
     enqueueWrite({ action: "deleteDailyTaskGroup", section: section, desc: desc, sheet: currentTabName });
@@ -786,6 +897,10 @@ async function deleteDailyTaskGroup(section, desc) {
 async function triggerSheetReset() {
     const chosenForm = document.getElementById('planning-form-select').value;
     if (!confirm(`Reset "${currentTabName}" using Default Week (Form ${chosenForm})?\n\nThis will replace current tasks on this tab.`)) return;
+
+    // Clear undo stack for this planning sheet since its rows are replaced
+    undoStacksByTab[currentTabName] = [];
+    updateUndoButton();
 
     document.getElementById('checklist-content').innerHTML = `<div style='padding:20px;text-align:center;'>Populating ${currentTabName} from Default Week (Form ${chosenForm})...</div>`;
     enqueueWrite({ action: "resetPlanningSheet", sheet: currentTabName, form: chosenForm });
@@ -813,6 +928,11 @@ async function triggerWeekRotation() {
             return;
         }
 
+        // Clear per-tab undo stacks since weeks shifted sheets
+        undoStacksByTab["Current Week"] = [];
+        undoStacksByTab["Next Week"] = [];
+        undoStacksByTab["Week 2 Out"] = [];
+
         alert("Schedule rotated successfully!");
         switchTab('Current Week', document.querySelectorAll('.nav-btn')[0]);
     } catch (error) {
@@ -836,7 +956,6 @@ function escapeAttr(str) {
 
 function switchTab(tabName, btnElement) {
     currentTabName = tabName;
-    undoStack = [];
     updateUndoButton();
     document.querySelectorAll('.nav-btn').forEach(btn => btn.classList.remove('active'));
     btnElement.classList.add('active');
