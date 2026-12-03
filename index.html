@@ -8,11 +8,21 @@
 </head>
 <body>
 
+    <!-- Top Navigation Bar with Center Switcher -->
     <nav class="navbar">
-        <div class="brand-logo">
-            <span class="brand-plus">A+</span>
-            <span class="brand-title">MATHNASIUM <small>CLEANING MATRIX</small></span>
+        <div class="nav-brand-group">
+            <div class="brand-logo">
+                <span class="brand-plus">A+</span>
+                <span class="brand-title">MATHNASIUM <small>CLEANING MATRIX</small></span>
+            </div>
+
+            <!-- Center Toggle Pill (Cedar Rapids vs Bettendorf) -->
+            <div class="center-switcher" role="group" aria-label="Select Center">
+                <button class="center-btn active" onclick="switchCenter('Cedar Rapids', this)">Cedar Rapids</button>
+                <button class="center-btn" onclick="switchCenter('Bettendorf', this)">Bettendorf</button>
+            </div>
         </div>
+
         <div class="nav-links">
             <button class="nav-btn active" onclick="switchTab('Current Week', this)">This Week</button>
             <button class="nav-btn" onclick="switchTab('Next Week', this)">Next Week</button>
@@ -25,10 +35,11 @@
     <div class="container">
         <div class="header-bar">
             <div class="header-left">
+                <span id="center-badge" class="center-pill">Cedar Rapids</span>
                 <h2 id="view-title">This Week's Checklist</h2>
                 <div id="week-date-container" class="week-date-box">
                     <label for="week-date-input">📅 Week Of:</label>
-                    <input type="text" id="week-date-input" placeholder="e.g. Nov 22 - Nov 28" onblur="saveWeekDate(this.value)">
+                    <input type="text" id="week-date-input" placeholder="e.g. Dec 6 - Dec 12" onblur="saveWeekDate(this.value)">
                 </div>
                 <span id="active-form-badge" class="form-badge" style="display: none;">Form A</span>
                 <span id="sync-status" class="sync-badge synced">✓ Synced</span>
