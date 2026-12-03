@@ -74,6 +74,64 @@ body {
     margin-left: 4px;
 }
 
+.nav-brand-group {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+}
+
+/* --- CENTER SWITCHER (CEDAR RAPIDS / BETTENDORF) --- */
+.center-switcher {
+    display: inline-flex;
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 6px;
+    padding: 2px;
+    gap: 2px;
+}
+
+.center-btn {
+    background: transparent;
+    border: none;
+    color: #94A3B8;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 700;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.center-btn:hover {
+    color: #FFFFFF;
+}
+
+.center-btn.active {
+    background-color: #FFFFFF;
+    color: var(--math-navy);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+.center-btn.active.bettendorf-active {
+    background-color: #0284C7;
+    color: #FFFFFF;
+}
+
+.center-pill {
+    background-color: var(--math-navy);
+    color: #FFFFFF;
+    font-size: 10px;
+    font-weight: 800;
+    padding: 2px 8px;
+    border-radius: 4px;
+    letter-spacing: 0.4px;
+    text-transform: uppercase;
+}
+
+.center-pill.bettendorf {
+    background-color: #0284C7;
+}
+
 .nav-links {
     display: flex;
     gap: 4px;

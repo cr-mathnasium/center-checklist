@@ -1,10 +1,13 @@
 // ============================================================================
-// CENTER CLEANING CHECKLIST - FRONTEND CONTROLLER (SERIALIZED SYNC QUEUE)
+// CENTER CLEANING CHECKLIST - MULTI-CENTER FRONTEND CONTROLLER
+// Supports switching between "Cedar Rapids" and "Bettendorf" with isolated
+// Google Sheet tabs, operating days, A/B forms, sync queues, and 5-step Undo.
 // ============================================================================
 
-const API_URL = "https://script.google.com/macros/s/AKfycbxI2UK0J0nRaziASBcP_0tQUktdlfjSE1dGcoqa_McxpjSA_FP2CRXtm1mF5ePtAPUTGQ/exec"; 
+const API_URL = "https://script.google.com/macros/s/AKfycby58atPCvDM2h3W2lL-R7ASUqSPlVpJ53zPmqbMD6ZnKH5c5in-iKuTf-LPYfWGua-dsg/exec"; 
 
 // --- GLOBAL APPLICATION STATE ---
+let currentCenter = "Cedar Rapids"; // "Cedar Rapids" or "Bettendorf"
 let currentTabName = "Current Week";
 let allArchiveRows = [];
 let selectedArchiveStamp = "";
@@ -21,12 +24,10 @@ let weekForms = { "Current Week": "A", "Next Week": "B", "Week 2 Out": "A" };
 let isEditMode = false;
 let draggedRowIndex = null;
 
-// --- PER-PAGE UNDO STACKS (LAST 5 ACTIONS PER TAB) ---
-const undoStacksByTab = {
-    "Current Week": [],
-    "Next Week": [],
-    "Week 2 Out": [],
-    "Master Task List": []
+// --- PER-CENTER, PER-PAGE UNDO STACKS (LAST 5 ACTIONS EACH) ---
+const undoStacksByCenter = {
+    "Cedar Rapids": { "Current Week": [], "Next Week": [], "Week 2 Out": [], "Master Task List": [] },
+    "Bettendorf":   { "Current Week": [], "Next Week": [], "Week 2 Out": [], "Master Task List": [] }
 };
 
 // --- SERIALIZED REQUEST QUEUE (PREVENTS RACE CONDITIONS & OVERWRITES) ---
@@ -46,9 +47,13 @@ function updateSyncIndicator() {
     }
 }
 
+/**
+ * Enqueues a write payload tagged with the active center so requests execute sequentially.
+ */
 function enqueueWrite(payloadObj) {
+    payloadObj.center = payloadObj.center || currentCenter;
     if (payloadObj.action === "syncMasterList") {
-        writeQueue = writeQueue.filter(item => item.action !== "syncMasterList");
+        writeQueue = writeQueue.filter(item => !(item.action === "syncMasterList" && item.center === payloadObj.center));
     }
     writeQueue.push(payloadObj);
     updateSyncIndicator();
@@ -91,12 +96,39 @@ async function waitForQueueFlush() {
 }
 
 // ============================================================================
-// 1. DATA FETCHING & ARCHIVE FILTERING
+// 1. CENTER SWITCHING & DATA FETCHING
 // ============================================================================
+
+async function switchCenter(centerName, btnElement) {
+    if (currentCenter === centerName) return;
+    await waitForQueueFlush();
+
+    currentCenter = centerName;
+    isEditMode = false;
+
+    // Update Center Switcher button styles
+    document.querySelectorAll('.center-btn').forEach(btn => {
+        btn.classList.remove('active', 'bettendorf-active');
+    });
+    btnElement.classList.add('active');
+    if (centerName === "Bettendorf") {
+        btnElement.classList.add('bettendorf-active');
+    }
+
+    // Update Center Pill in Header
+    const badge = document.getElementById('center-badge');
+    if (badge) {
+        badge.innerText = centerName;
+        badge.className = centerName === "Bettendorf" ? "center-pill bettendorf" : "center-pill";
+    }
+
+    updateUndoButton();
+    fetchTasks(currentTabName);
+}
 
 async function fetchTasks(sheetName) {
     const contentEl = document.getElementById('checklist-content');
-    contentEl.innerHTML = "<div style='padding:20px;text-align:center;font-weight:600;color:#475569;'>Loading checklist matrix...</div>";
+    contentEl.innerHTML = `<div style='padding:20px;text-align:center;font-weight:600;color:#475569;'>Loading ${currentCenter} checklist...</div>`;
     
     await waitForQueueFlush();
 
@@ -104,7 +136,8 @@ async function fetchTasks(sheetName) {
     const targetBackendSheet = isArchive ? "Archive Log" : sheetName;
 
     try {
-        const response = await fetch(`${API_URL}?sheet=${encodeURIComponent(targetBackendSheet)}`);
+        const url = `${API_URL}?center=${encodeURIComponent(currentCenter)}&sheet=${encodeURIComponent(targetBackendSheet)}`;
+        const response = await fetch(url);
         const json = await response.json();
         
         if (json && json.masterOperatingDays) {
@@ -161,7 +194,7 @@ function changeArchiveWeek(stamp) {
 }
 
 // ============================================================================
-// 2. HELPER UTILITIES & PER-PAGE UNDO STACK
+// 2. HELPER UTILITIES & PER-CENTER/PER-PAGE UNDO STACK
 // ============================================================================
 
 function getScheduleType(task) {
@@ -186,16 +219,19 @@ function toggleEditMode() {
 }
 
 function getActiveUndoStack() {
-    if (!undoStacksByTab[currentTabName]) {
-        undoStacksByTab[currentTabName] = [];
+    if (!undoStacksByCenter[currentCenter]) {
+        undoStacksByCenter[currentCenter] = {};
     }
-    return undoStacksByTab[currentTabName];
+    if (!undoStacksByCenter[currentCenter][currentTabName]) {
+        undoStacksByCenter[currentCenter][currentTabName] = [];
+    }
+    return undoStacksByCenter[currentCenter][currentTabName];
 }
 
 function pushUndoAction(actionObj) {
     const stack = getActiveUndoStack();
     stack.push(actionObj);
-    if (stack.length > 5) stack.shift(); // Keep last 5 edits per page
+    if (stack.length > 5) stack.shift();
     updateUndoButton();
 }
 
@@ -203,7 +239,6 @@ function updateUndoButton() {
     const btn = document.getElementById('undo-btn');
     if (!btn) return;
     
-    // Hide on read-only Archive view
     if (currentTabName.startsWith("Archive")) {
         btn.style.display = "none";
         return;
@@ -225,7 +260,6 @@ async function undoLastAction() {
     const action = stack.pop();
     updateUndoButton();
 
-    // 1. Master Task List Snapshot Undo (covers field edits, reorders, deletes, and adds)
     if (action.type === 'masterSnapshot') {
         taskData = JSON.parse(JSON.stringify(action.snapshot));
         renderChecklist();
@@ -233,7 +267,6 @@ async function undoLastAction() {
         return;
     }
 
-    // 2. Matrix Single-Cell Undo (Initials, Section, Description)
     if (action.type === 'cell') {
         const item = taskData.find(t => t.rowNum == action.rowNum);
         if (item) {
@@ -253,14 +286,12 @@ async function undoLastAction() {
         }
         renderChecklist();
     } 
-    // 3. Matrix Drag-and-Drop Day Move Undo
     else if (action.type === 'day') {
         const item = taskData.find(t => t.rowNum == action.rowNum);
         if (item) item.Day = action.oldDay;
         renderChecklist();
         enqueueWrite({ action: "updateCell", rowNum: action.rowNum, colNum: 1, value: action.oldDay, sheet: action.sheet });
     } 
-    // 4. Matrix Daily Group Edit Undo (restores Section & Description across all days)
     else if (action.type === 'dailyGroup') {
         action.rows.forEach(prev => {
             const match = taskData.find(t => t.rowNum == prev.rowNum);
@@ -277,7 +308,6 @@ async function undoLastAction() {
         });
         renderChecklist();
     }
-    // 5. Matrix Deleted Task(s) Undo (re-adds deleted task rows back to sheet)
     else if (action.type === 'matrixDelete') {
         for (const deletedTask of action.deletedRows) {
             enqueueWrite({
@@ -359,10 +389,8 @@ function renderChecklist() {
         return;
     }
 
-    // --- MATRIX VIEW RENDERING (This Week, Next Week, 2 Weeks Out, Archive) ---
     const allowDragDrop = isPlanningTab || (isCurrentWeekTab && isEditMode);
     const allowTextEditing = isPlanningTab || (isCurrentWeekTab && isEditMode);
-    // Only hide completion controls during This Week's Edit Mode; allow pre-completing on Next Week & 2 Weeks Out
     const hideCompletionControls = (isCurrentWeekTab && isEditMode);
 
     const activeOperatingDays = isNextWeekTab ? nextWeekOperatingDays : 
@@ -555,7 +583,7 @@ function renderChecklist() {
 
 function renderMasterTaskTable(container) {
     if (taskData.length === 0) {
-        container.innerHTML = "<div style='padding: 20px; text-align: center;'>No tasks found in Default Week. Use the bar above to add tasks.</div>";
+        container.innerHTML = `<div style='padding: 20px; text-align: center;'>No tasks found in ${currentCenter} Default Week. Use the bar above to add tasks.</div>`;
         return;
     }
 
@@ -630,7 +658,6 @@ function updateMasterField(index, fieldName, newValue) {
     if (!taskData[index]) return;
     if ((taskData[index][fieldName] || "") === newValue) return;
 
-    // Record snapshot before applying change so it can be undone
     pushUndoAction({
         type: 'masterSnapshot',
         snapshot: JSON.parse(JSON.stringify(taskData))
@@ -745,7 +772,6 @@ function handleDailyGroupEdit(oldSec, oldDesc, newSec, newDesc) {
     const matchingRows = taskData.filter(t => (t.Section || "") === oldSec && (t["Task Description"] || "") === oldDesc);
     if (matchingRows.length === 0) return;
 
-    // Save previous values across all matching days so Undo restores the whole group
     pushUndoAction({
         type: 'dailyGroup',
         sheet: currentTabName,
@@ -819,7 +845,7 @@ function saveOperatingDays() {
     const checked = Array.from(document.querySelectorAll('#day-checkboxes input:checked')).map(cb => cb.value);
     masterOperatingDays = checked;
     enqueueWrite({ action: "saveMasterOperatingDays", days: checked });
-    alert("Default Operating Days queued to save!");
+    alert(`${currentCenter} Default Operating Days queued to save!`);
 }
 
 async function addNewTask() {
@@ -899,29 +925,28 @@ async function deleteDailyTaskGroup(section, desc) {
 
 async function triggerSheetReset() {
     const chosenForm = document.getElementById('planning-form-select').value;
-    if (!confirm(`Reset "${currentTabName}" using Default Week (Form ${chosenForm})?\n\nThis will replace current tasks on this tab.`)) return;
+    if (!confirm(`Reset ${currentCenter}'s "${currentTabName}" using Default Week (Form ${chosenForm})?\n\nThis will replace current tasks on this tab.`)) return;
 
-    // Clear undo stack for this planning sheet since its rows are replaced
-    undoStacksByTab[currentTabName] = [];
+    undoStacksByCenter[currentCenter][currentTabName] = [];
     updateUndoButton();
 
-    document.getElementById('checklist-content').innerHTML = `<div style='padding:20px;text-align:center;'>Populating ${currentTabName} from Default Week (Form ${chosenForm})...</div>`;
+    document.getElementById('checklist-content').innerHTML = `<div style='padding:20px;text-align:center;'>Populating ${currentCenter} ${currentTabName} (Form ${chosenForm})...</div>`;
     enqueueWrite({ action: "resetPlanningSheet", sheet: currentTabName, form: chosenForm });
     await fetchTasks(currentTabName);
 }
 
 async function triggerWeekRotation() {
-    if (!confirm("Rotate Weeks?\n\n• Archives 'This Week'\n• Moves 'Next Week' → 'This Week'\n• Moves '2 Weeks Out' → 'Next Week'\n• Auto-generates next alternating Form for '2 Weeks Out'")) return;
-    if (!confirm("FINAL CONFIRMATION: Proceed with weekly rotation?")) return;
+    if (!confirm(`Rotate Weeks for ${currentCenter}?\n\n• Archives 'This Week'\n• Moves 'Next Week' → 'This Week'\n• Moves '2 Weeks Out' → 'Next Week'\n• Auto-generates next alternating Form for '2 Weeks Out'`)) return;
+    if (!confirm(`FINAL CONFIRMATION: Proceed with weekly rotation for ${currentCenter}?`)) return;
 
-    document.getElementById('checklist-content').innerHTML = "<div style='padding:20px;text-align:center;'>Archiving and shifting 2-week schedule...</div>";
+    document.getElementById('checklist-content').innerHTML = `<div style='padding:20px;text-align:center;'>Archiving and shifting ${currentCenter} 2-week schedule...</div>`;
     await waitForQueueFlush();
 
     try {
         const response = await fetch(API_URL, {
             method: "POST",
             headers: { "Content-Type": "text/plain" },
-            body: JSON.stringify({ action: "rotateWeek" })
+            body: JSON.stringify({ action: "rotateWeek", center: currentCenter })
         });
         const result = await response.json();
         
@@ -931,12 +956,11 @@ async function triggerWeekRotation() {
             return;
         }
 
-        // Clear per-tab undo stacks since weeks shifted sheets
-        undoStacksByTab["Current Week"] = [];
-        undoStacksByTab["Next Week"] = [];
-        undoStacksByTab["Week 2 Out"] = [];
+        undoStacksByCenter[currentCenter]["Current Week"] = [];
+        undoStacksByCenter[currentCenter]["Next Week"] = [];
+        undoStacksByCenter[currentCenter]["Week 2 Out"] = [];
 
-        alert("Schedule rotated successfully!");
+        alert(`${currentCenter} schedule rotated successfully!`);
         switchTab('Current Week', document.querySelectorAll('.nav-btn')[0]);
     } catch (error) {
         console.error("Rotation Error:", error);
