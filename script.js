@@ -359,9 +359,11 @@ function renderChecklist() {
         return;
     }
 
+    // --- MATRIX VIEW RENDERING (This Week, Next Week, 2 Weeks Out, Archive) ---
     const allowDragDrop = isPlanningTab || (isCurrentWeekTab && isEditMode);
     const allowTextEditing = isPlanningTab || (isCurrentWeekTab && isEditMode);
-    const hideCompletionControls = isPlanningTab || (isCurrentWeekTab && isEditMode);
+    // Only hide completion controls during This Week's Edit Mode; allow pre-completing on Next Week & 2 Weeks Out
+    const hideCompletionControls = (isCurrentWeekTab && isEditMode);
 
     const activeOperatingDays = isNextWeekTab ? nextWeekOperatingDays : 
                                 (isWeek2Tab ? week2OperatingDays : allDays);
