@@ -516,6 +516,7 @@ function renderChecklist() {
                     bodyHtml += `
                         <td ${dragAttributes} ${dropAttributes}>
                             <div class="compact-cell-content">
+                                ${allowDragDrop ? '<span class="drag-handle" title="Drag to move day">⋮⋮</span>' : ''}
                                 <input type="text" class="cell-initials ${hasInitials ? 'has-initials' : ''}" 
                                        value="${initialsVal}" placeholder="—" maxlength="4" ${isArchiveTab ? 'disabled' : ''}
                                        onblur="handleAsyncInitials(${task.rowNum}, this.value)">
